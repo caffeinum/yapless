@@ -466,7 +466,21 @@ final class AppController {
                      audioCapture.effectiveSilenceFloor,
                      config.audio.silenceFloor))
 
-        if let reason = silenceRefusal() {
+        if let dictation = streaming, !dictation.isLoaded {
+            streaming = nil
+            dictation.cancel()
+            print("live: model still loading at stop (CoreML recompiling) — batch transcription instead")
+            Self.spawnLiveWarmup()
+        }
+
+        // The silence guard exists because whisper invents sentences from
+        // silence. The streaming model outputs nothing on silence, so when it
+        // runs, its own result is the verdict: words → speech, none → the
+        // guard decides before batch. On the raw 3-channel built-in mic speech
+        // sits only 4-13x above the room (2026-12-01), and every level-based
+        // floor tried refused real dictations — which in live mode left the
+        // field without the tail.
+        if streaming == nil, let reason = silenceRefusal() {
             refuseSilentRecording(reason: reason, audioURL: audioURL)
             return
         }
@@ -476,12 +490,6 @@ final class AppController {
 
         // Streaming already decoded everything but the last ~second; its final
         // is the transcript. The batch engine only runs if streaming failed.
-        if let dictation = streaming, !dictation.isLoaded {
-            streaming = nil
-            dictation.cancel()
-            print("live: model still loading at stop (CoreML recompiling) — batch transcription instead")
-            Self.spawnLiveWarmup()
-        }
         if let dictation = streaming {
             streaming = nil
             dictation.finish { [weak self] result in
@@ -491,11 +499,11 @@ final class AppController {
                     self?.saveHistoryIfEnabled(text: text, audioURL: audioURL)
                     self?.handleTranscriptionResult(text)
                 case .success:
-                    print("live: stream produced no text — falling back to batch transcription")
-                    self?.transcribeBatch(audioURL: audioURL)
+                    print("live: stream produced no text — silence guard, then batch")
+                    self?.guardedBatch(audioURL: audioURL)
                 case .failure(let error):
-                    print("live: stream failed (\(error.localizedDescription)) — falling back to batch transcription")
-                    self?.transcribeBatch(audioURL: audioURL)
+                    print("live: stream failed (\(error.localizedDescription)) — silence guard, then batch")
+                    self?.guardedBatch(audioURL: audioURL)
                 }
             }
             return
@@ -531,6 +539,14 @@ final class AppController {
         } else {
             print("live: could not start warm-up: posix_spawn \(status)")
         }
+    }
+
+    private func guardedBatch(audioURL: URL) {
+        if let reason = silenceRefusal() {
+            refuseSilentRecording(reason: reason, audioURL: audioURL)
+            return
+        }
+        transcribeBatch(audioURL: audioURL)
     }
 
     private func transcribeBatch(audioURL: URL) {
