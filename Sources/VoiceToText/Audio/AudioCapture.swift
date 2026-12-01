@@ -86,6 +86,23 @@ final class AudioCapture {
         return min(silenceFloor, max(lead * Self.floorOverNoise, Self.minimumFloor))
     }
 
+    /// Scales the display (pill level, equalizer gate) by how much quieter
+    /// this mic runs than the one the absolute constants were tuned on. 1
+    /// until the lead-in is measured, then fixed for the recording; ~11x on
+    /// the raw 3-channel built-in mic, 1 on a processed one.
+    private var displayGain: Float = 1
+    private var displayGainMeasured = false
+
+    private func measureDisplayGainIfReady() {
+        guard !displayGainMeasured,
+              blockLevels.reduce(0, { $0 + $1.seconds }) >= Self.leadInSeconds else { return }
+        displayGainMeasured = true
+        displayGain = silenceFloor / effectiveSilenceFloor
+        if displayGain > 1 {
+            print(String(format: "Quiet input: display gain %.1fx (floor %.4f)", displayGain, effectiveSilenceFloor))
+        }
+    }
+
     /// Seconds of voice-level audio in the current recording.
     var voicedSeconds: Double {
         let floor = effectiveSilenceFloor
@@ -179,6 +196,8 @@ final class AudioCapture {
         bufferMaxSample = 0
         bufferRMSSum = 0
         blockLevels.removeAll(keepingCapacity: true)
+        displayGain = 1
+        displayGainMeasured = false
         lastStatsLog = Date()
         tailLock.lock(); tailSamples.removeAll(keepingCapacity: true); tailLock.unlock()
 
@@ -432,6 +451,7 @@ final class AudioCapture {
             if buffer.format.sampleRate > 0 {
                 blockLevels.append((rms, Double(buffer.frameLength) / buffer.format.sampleRate))
             }
+            measureDisplayGainIfReady()
 
             let now = Date()
             if now.timeIntervalSince(lastStatsLog) >= 1.0 {
@@ -444,8 +464,9 @@ final class AudioCapture {
             }
         }
 
+        let shownLevel = min(1, level * displayGain)
         DispatchQueue.main.async { [weak self] in
-            self?.onAudioLevel?(level)
+            self?.onAudioLevel?(shownLevel)
             self?.onFrequencySpectrum?(spectrum)
         }
 
@@ -557,8 +578,7 @@ final class AudioCapture {
 
         vDSP_rmsqv(channelData, 1, &rms, vDSP_Length(frameLength))
 
-        let normalizedLevel = min(1.0, rms * 5)
-        return normalizedLevel
+        return rms * 5
     }
 
     private func calculateSpectrum(buffer: AVAudioPCMBuffer) -> [Float] {
@@ -654,7 +674,7 @@ final class AudioCapture {
         // the per-band version managed 0.48 and lit up 97% of silent frames.
         let reference = max(spectrumPeak, 1e-6)
         let span: Float = 30
-        let gate = min(1, framePeak / 0.03)
+        let gate = min(1, framePeak * displayGain / 0.03)
 
         for i in 0..<frequencyBands {
             let relative = max(bands[i] / reference, 1e-5)
