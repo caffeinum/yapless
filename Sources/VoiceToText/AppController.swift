@@ -416,8 +416,8 @@ final class AppController {
         guard voiced < required else { return nil }
 
         return String(
-            format: "only %.2fs of voice-level audio (need %.2fs above rms %.3f)",
-            voiced, required, config.audio.silenceFloor
+            format: "only %.2fs of voice-level audio (need %.2fs above rms %.4f)",
+            voiced, required, audioCapture.effectiveSilenceFloor
         )
     }
 
@@ -460,9 +460,10 @@ final class AppController {
 
         // Logged on every run, not just refusals: tuning the threshold later
         // needs the distribution of accepted recordings too.
-        print(String(format: "Voiced audio: %.2fs (threshold %.2fs above rms %.3f)",
+        print(String(format: "Voiced audio: %.2fs (threshold %.2fs above rms %.4f, configured %.3f)",
                      audioCapture.voicedSeconds,
                      config.audio.minVoicedSeconds,
+                     audioCapture.effectiveSilenceFloor,
                      config.audio.silenceFloor))
 
         if let reason = silenceRefusal() {

@@ -53,8 +53,44 @@ final class AudioCapture {
     /// guard. NOT the same scale as `calculateRMS`, which returns a display
     /// level (rms * 5) — the guard is calibrated against raw RMS.
     var silenceFloor: Float = 0.01
+    /// Per-block raw RMS and duration of the current recording; the guard's
+    /// floor is only known once the lead-in has been measured.
+    private var blockLevels: [(rms: Float, seconds: Double)] = []
+    /// Lead-in measured for the adaptive floor: before the start cue anyone
+    /// is speaking, so this is the room through this mic at this gain.
+    static let leadInSeconds = 0.3
+    /// Speech sits at least this far above the room on every mic measured.
+    static let floorOverNoise: Float = 20
+    /// Never below this, whatever the room: a floor at the noise itself
+    /// would count hiss as voice.
+    static let minimumFloor: Float = 0.0005
+
+    /// The raw-RMS level a block must exceed to count as voice.
+    ///
+    /// `silenceFloor` was calibrated on the built-in mic's processed mono
+    /// stream. On 2026-11-30 the same mic began delivering 3 raw channels,
+    /// ~30dB quieter (speech peaks ~0.01, room ~0.00005), and every recording
+    /// was refused. So the floor drops to 20x the lead-in noise when that is
+    /// lower — over 1593 recordings from the processed mic this changed no
+    /// decision, and it accepts every one from the raw mic. A lead-in of
+    /// digital zeros says nothing about the room and keeps the configured floor.
+    var effectiveSilenceFloor: Float {
+        var energy: Double = 0
+        var seconds: Double = 0
+        for block in blockLevels where seconds < Self.leadInSeconds {
+            energy += Double(block.rms * block.rms) * block.seconds
+            seconds += block.seconds
+        }
+        guard seconds > 0, energy > 0 else { return silenceFloor }
+        let lead = Float((energy / seconds).squareRoot())
+        return min(silenceFloor, max(lead * Self.floorOverNoise, Self.minimumFloor))
+    }
+
     /// Seconds of voice-level audio in the current recording.
-    private(set) var voicedSeconds: Double = 0
+    var voicedSeconds: Double {
+        let floor = effectiveSilenceFloor
+        return blockLevels.filter { $0.rms > floor }.reduce(0) { $0 + $1.seconds }
+    }
 
     /// Rolling tail of the recording (16k mono Int16), for live captions.
     /// The WAV on disk can't be read mid-write — its header says 0 bytes
@@ -142,7 +178,7 @@ final class AudioCapture {
         block = nil
         bufferMaxSample = 0
         bufferRMSSum = 0
-        voicedSeconds = 0
+        blockLevels.removeAll(keepingCapacity: true)
         lastStatsLog = Date()
         tailLock.lock(); tailSamples.removeAll(keepingCapacity: true); tailLock.unlock()
 
@@ -393,8 +429,8 @@ final class AudioCapture {
             bufferRMSSum += rms
             bufferCount += 1
 
-            if rms > silenceFloor, buffer.format.sampleRate > 0 {
-                voicedSeconds += Double(buffer.frameLength) / buffer.format.sampleRate
+            if buffer.format.sampleRate > 0 {
+                blockLevels.append((rms, Double(buffer.frameLength) / buffer.format.sampleRate))
             }
 
             let now = Date()
