@@ -81,10 +81,26 @@ final class AudioCapture {
         return min(silenceFloor, max(quietestBlock * Self.floorOverNoise, Self.minimumFloor))
     }
 
-    /// Scales the display (pill level, equalizer gate) by how much quieter
-    /// this mic runs than the one the absolute constants were tuned on:
-    /// ~10-20x on the raw built-in mic, 1 on a processed one.
-    private var displayGain: Float { silenceFloor / effectiveSilenceFloor }
+    /// Scales the display (pill level, equalizer gate) so speech reads the
+    /// same on any mic. The constants were tuned on a processed mic where
+    /// loud speech blocks sit near rms 0.06; the raw built-in mic gives
+    /// ~0.004. Gain follows a slowly decaying peak of the speech level
+    /// (3s), clamped to 1...40: a processed mic stays at 1, and a pause
+    /// can't blow room noise up to full height. Tying it to the room level
+    /// instead failed as soon as the room got louder (gain fell to 1.2x).
+    private static let displayTargetRMS: Float = 0.06
+    private var levelPeak: Float = 0
+    private var lastLevelPeakTime = Date()
+    private var displayGain: Float {
+        min(40, max(1, Self.displayTargetRMS / max(levelPeak, 1e-6)))
+    }
+
+    private func trackLevelPeak(_ rms: Float) {
+        let now = Date()
+        let dt = Float(min(max(now.timeIntervalSince(lastLevelPeakTime), 0.001), 0.25))
+        lastLevelPeakTime = now
+        levelPeak = max(rms, levelPeak * exp(-dt / 3.0))
+    }
 
     /// Seconds of voice-level audio in the current recording.
     var voicedSeconds: Double {
@@ -180,6 +196,7 @@ final class AudioCapture {
         bufferRMSSum = 0
         blockLevels.removeAll(keepingCapacity: true)
         quietestBlock = .infinity
+        levelPeak = 0
         lastStatsLog = Date()
         tailLock.lock(); tailSamples.removeAll(keepingCapacity: true); tailLock.unlock()
 
@@ -434,6 +451,7 @@ final class AudioCapture {
                 blockLevels.append((rms, Double(buffer.frameLength) / buffer.format.sampleRate))
             }
             if rms > 0 { quietestBlock = min(quietestBlock, rms) }
+            trackLevelPeak(rms)
 
             let now = Date()
             if now.timeIntervalSince(lastStatsLog) >= 1.0 {
