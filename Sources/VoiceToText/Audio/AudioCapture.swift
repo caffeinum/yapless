@@ -56,52 +56,35 @@ final class AudioCapture {
     /// Per-block raw RMS and duration of the current recording; the guard's
     /// floor is only known once the lead-in has been measured.
     private var blockLevels: [(rms: Float, seconds: Double)] = []
-    /// Lead-in measured for the adaptive floor: before the start cue anyone
-    /// is speaking, so this is the room through this mic at this gain.
-    static let leadInSeconds = 0.3
     /// Speech sits at least this far above the room on every mic measured.
-    static let floorOverNoise: Float = 20
+    static let floorOverNoise: Float = 30
     /// Never below this, whatever the room: a floor at the noise itself
     /// would count hiss as voice.
     static let minimumFloor: Float = 0.0005
+    /// Quietest non-zero 100ms block so far: the room through this mic at
+    /// this gain. Every dictation has a gap between words somewhere.
+    private var quietestBlock: Float = .infinity
 
     /// The raw-RMS level a block must exceed to count as voice.
     ///
     /// `silenceFloor` was calibrated on the built-in mic's processed mono
     /// stream. On 2026-11-30 the same mic began delivering 3 raw channels,
     /// ~30dB quieter (speech peaks ~0.01, room ~0.00005), and every recording
-    /// was refused. So the floor drops to 20x the lead-in noise when that is
-    /// lower — over 1593 recordings from the processed mic this changed no
-    /// decision, and it accepts every one from the raw mic. A lead-in of
-    /// digital zeros says nothing about the room and keeps the configured floor.
+    /// was refused. So the floor drops to 30x the quietest block when that is
+    /// lower. Replayed over 1611 recordings: no decision changed on the
+    /// processed mic, every raw-mic dictation accepted, a silent one refused.
+    /// The first version measured only the first 0.3s, and failed whenever
+    /// the start cue played through the laptop speakers into the mic.
+    /// Digital zeros say nothing about the room and are skipped.
     var effectiveSilenceFloor: Float {
-        var energy: Double = 0
-        var seconds: Double = 0
-        for block in blockLevels where seconds < Self.leadInSeconds {
-            energy += Double(block.rms * block.rms) * block.seconds
-            seconds += block.seconds
-        }
-        guard seconds > 0, energy > 0 else { return silenceFloor }
-        let lead = Float((energy / seconds).squareRoot())
-        return min(silenceFloor, max(lead * Self.floorOverNoise, Self.minimumFloor))
+        guard quietestBlock.isFinite else { return silenceFloor }
+        return min(silenceFloor, max(quietestBlock * Self.floorOverNoise, Self.minimumFloor))
     }
 
     /// Scales the display (pill level, equalizer gate) by how much quieter
-    /// this mic runs than the one the absolute constants were tuned on. 1
-    /// until the lead-in is measured, then fixed for the recording; ~11x on
-    /// the raw 3-channel built-in mic, 1 on a processed one.
-    private var displayGain: Float = 1
-    private var displayGainMeasured = false
-
-    private func measureDisplayGainIfReady() {
-        guard !displayGainMeasured,
-              blockLevels.reduce(0, { $0 + $1.seconds }) >= Self.leadInSeconds else { return }
-        displayGainMeasured = true
-        displayGain = silenceFloor / effectiveSilenceFloor
-        if displayGain > 1 {
-            print(String(format: "Quiet input: display gain %.1fx (floor %.4f)", displayGain, effectiveSilenceFloor))
-        }
-    }
+    /// this mic runs than the one the absolute constants were tuned on:
+    /// ~10-20x on the raw built-in mic, 1 on a processed one.
+    private var displayGain: Float { silenceFloor / effectiveSilenceFloor }
 
     /// Seconds of voice-level audio in the current recording.
     var voicedSeconds: Double {
@@ -196,8 +179,7 @@ final class AudioCapture {
         bufferMaxSample = 0
         bufferRMSSum = 0
         blockLevels.removeAll(keepingCapacity: true)
-        displayGain = 1
-        displayGainMeasured = false
+        quietestBlock = .infinity
         lastStatsLog = Date()
         tailLock.lock(); tailSamples.removeAll(keepingCapacity: true); tailLock.unlock()
 
@@ -451,7 +433,7 @@ final class AudioCapture {
             if buffer.format.sampleRate > 0 {
                 blockLevels.append((rms, Double(buffer.frameLength) / buffer.format.sampleRate))
             }
-            measureDisplayGainIfReady()
+            if rms > 0 { quietestBlock = min(quietestBlock, rms) }
 
             let now = Date()
             if now.timeIntervalSince(lastStatsLog) >= 1.0 {
